@@ -74,10 +74,7 @@ namespace nc {
                     program_ = program;
                     instruction_ = instruction;
 
-                    AllegrexExpressionFactory factory(architecture_);
-                    AllegrexExpressionFactoryCallback _(factory, program->getBasicBlockForInstruction(instruction), instruction);
-
-                    createStatements(_, instruction, program);
+                    createStatements(instruction, program, program->getBasicBlockForInstruction(instruction), nullptr);
                 }
 
             private:
@@ -159,14 +156,19 @@ namespace nc {
                     }
                 }
 
-                void createStatements(AllegrexExpressionFactoryCallback & _, const AllegrexInstruction *instruction, core::ir::Program *program) {
+                const BasicBlock *createStatements(const AllegrexInstruction *instruction, core::ir::Program *program,
+                                                   core::ir::BasicBlock *basicBlock,
+                                                   const AllegrexInstruction *delaySlotOwner) {
                     using namespace core::irgen::expressions;
 
                     allegrex_operand operand[8];
 
                     auto insn = disassemble(instruction, operand);
-                    if (insn == nullptr)
-                        return;
+                    assert(insn);
+
+                    AllegrexExpressionFactory factory(architecture_);
+                    AllegrexExpressionFactoryCallback _(factory, basicBlock,
+                                                        delaySlotOwner ? delaySlotOwner : instruction);
 
                     _[regizter(AllegrexRegisters::zero()) ^= constant(0)];
 
@@ -240,22 +242,32 @@ namespace nc {
                         }
                     };
 
-                    auto delayslot = [&](AllegrexExpressionFactoryCallback & callback) -> AllegrexExpressionFactoryCallback & {
-                        auto delayslot = checked_cast<const AllegrexInstruction *>(instructions_->get(instruction->endAddr()).get());
-                        if (delayslot) {
-                            createStatements(callback, delayslot, program);
+                    auto generateCodeForDelaySlotInstruction = [&]() {
+                        if (delaySlotOwner) {
+                            throw core::irgen::InvalidInstructionException(
+                                tr("An instruction with a delay slot should not be in a delay slot."));
                         }
-                        else {
-                            throw core::irgen::InvalidInstructionException(tr("Cannot find a delay slot at 0x%1.").arg(instruction->endAddr(), 0, 16));
+
+                        if (auto delaySlotInstruction = checked_cast<const AllegrexInstruction *>(
+                                instructions_->get(instruction->endAddr()).get())) {
+
+                            _.setBasicBlock(createStatements(delaySlotInstruction, program, basicBlock, instruction));
+                        } else {
+                            throw core::irgen::InvalidInstructionException(
+                                tr("Cannot find a delay slot instruction at 0x%1.").arg(instruction->endAddr(), 0, 16));
                         }
-                        return callback;
                     };
 
                     core::ir::BasicBlock *cachedDirectSuccessor = nullptr;
                     core::ir::BasicBlock *cachedNextDirectSuccessor = nullptr;
+
                     auto directSuccessor = [&]() -> core::ir::BasicBlock * {
                         if (!cachedDirectSuccessor) {
-                            cachedDirectSuccessor = program->createBasicBlock(instruction->endAddr());
+                            if (delaySlotOwner) {
+                                cachedDirectSuccessor = program->createBasicBlock();
+                            } else {
+                                cachedDirectSuccessor = program->createBasicBlock(instruction->endAddr());
+                            }
                         }
                         return cachedDirectSuccessor;
                     };
@@ -266,7 +278,6 @@ namespace nc {
                         return cachedNextDirectSuccessor;
                     };
 
-                    auto directSuccessorAddress = constant(instruction->endAddr());
                     auto nextDirectSuccessorAddress = constant(instruction->endAddr() + instruction->size());
 
                     AllegrexExpressionFactory factory(architecture_);
@@ -487,8 +498,8 @@ namespace nc {
                         _(std::make_unique<core::ir::InlineAssembly>());
                         break;                   
                     case I_J: {
-                        delayslot(_)[jump(imm(0))];
-                        break;
+                        generateCodeForDelaySlotInstruction();
+                        _[jump(imm(0))];
                     }
                     case I_JR: {
                         if (operand[0].reg == R_RA) {
@@ -572,10 +583,12 @@ namespace nc {
                         break;
                     case I_MOVN: {
                         AllegrexExpressionFactoryCallback then(factory, program->createBasicBlock(), instruction);
+                        then[
+                            gpr(0) ^= gpr(1), jump(directSuccessor())
+                        ];
+
                         _[
-                            jump(~(gpr(2) == constant(0)),
-                                 (then[gpr(0) ^= gpr(1), jump(directSuccessor())]).basicBlock(),
-                                 directSuccessor())
+                            jump(gpr(2), then.basicBlock(), directSuccessor())
                         ];
                         break;
                     }
@@ -1079,6 +1092,8 @@ namespace nc {
                         _(std::make_unique<core::ir::InlineAssembly>());
                         break;
                     }
+
+                    return cachedDirectSuccessor ? cachedDirectSuccessor : _.basicBlock();
                 }
 
                 const nc::arch::allegrex::allegrex_instruction *disassemble(const AllegrexInstruction *instruction, allegrex_operand operand[8]) {
